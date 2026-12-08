@@ -178,7 +178,18 @@ client.unsubscribe({ uri: 'embedded:info' });
 client.setLoggingLevel({ level: 'info' });
 ```
 
-From protocol 2026-07-28, `setLoggingLevel` throws, because servers take the level from each request instead.
+From protocol 2026-07-28, `setLoggingLevel` throws.
+Set the level on each request instead:
+
+```javascript
+client.callTool({
+    name: 'greet',
+    arguments: { name: 'k6' },
+    _meta: { 'io.modelcontextprotocol/logLevel': 'info' },
+});
+```
+
+Request parameters use the MCP field names, such as `_meta`, `cursor` and `inputResponses`.
 
 #### What about metrics?
 

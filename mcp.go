@@ -3,6 +3,7 @@ package compare
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"net/http"
@@ -234,11 +235,44 @@ func call[R any](c *Client, method string, fn func(context.Context) (R, error)) 
 	return res, err
 }
 
-// listAll drains a paginated SDK iterator into a non-nil slice.
-func listAll[T any](c *Client, method string, items func(context.Context) iter.Seq2[*T, error]) ([]T, error) {
-	return call(c, method, func(ctx context.Context) ([]T, error) {
+// decode converts script params to an SDK params type through their JSON
+// form, so scripts use MCP wire names such as _meta. Sobek's ExportTo would
+// copy every field into the embedded Meta map and send it as _meta.
+func decode[P any](v sobek.Value) (*P, error) {
+	p := new(P)
+	if common.IsNullish(v) {
+		return p, nil
+	}
+	b, err := json.Marshal(v.Export())
+	if err != nil {
+		return nil, fmt.Errorf("invalid params: %w", err)
+	}
+	if err := json.Unmarshal(b, p); err != nil {
+		return nil, fmt.Errorf("invalid params: %w", err)
+	}
+	return p, nil
+}
+
+// request decodes params and runs fn as one measured MCP request.
+func request[P, R any](c *Client, method string, params sobek.Value, fn func(context.Context, *P) (R, error)) (R, error) {
+	p, err := decode[P](params)
+	if err != nil {
+		var zero R
+		return zero, err
+	}
+	return call(c, method, func(ctx context.Context) (R, error) { return fn(ctx, p) })
+}
+
+// noResult adapts SDK calls that only return an error.
+func noResult[P any](fn func(context.Context, *P) error) func(context.Context, *P) (struct{}, error) {
+	return func(ctx context.Context, p *P) (struct{}, error) { return struct{}{}, fn(ctx, p) }
+}
+
+// listAll decodes params and drains a paginated SDK iterator into a non-nil slice.
+func listAll[P, T any](c *Client, method string, params sobek.Value, items func(context.Context, *P) iter.Seq2[*T, error]) ([]T, error) {
+	return request(c, method, params, func(ctx context.Context, p *P) ([]T, error) {
 		all := []T{}
-		for item, err := range items(ctx) {
+		for item, err := range items(ctx, p) {
 			if err != nil {
 				return nil, err
 			}
@@ -273,149 +307,105 @@ func (c *Client) Discover() (*mcp.DiscoverResult, error) {
 	})
 }
 
-func (c *Client) ListTools(r mcp.ListToolsParams) (*mcp.ListToolsResult, error) {
-	return call(c, "ListTools", func(ctx context.Context) (*mcp.ListToolsResult, error) {
-		return c.session.ListTools(ctx, &r)
-	})
-}
-
-type ListAllToolsParams struct {
-	Meta mcp.Meta
+func (c *Client) ListTools(params sobek.Value) (*mcp.ListToolsResult, error) {
+	return request(c, "ListTools", params, c.session.ListTools)
 }
 
 type ListAllToolsResult struct {
 	Tools []mcp.Tool
 }
 
-func (c *Client) ListAllTools(r ListAllToolsParams) (*ListAllToolsResult, error) {
-	tools, err := listAll(c, "ListAllTools", func(ctx context.Context) iter.Seq2[*mcp.Tool, error] {
-		return c.session.Tools(ctx, &mcp.ListToolsParams{Meta: r.Meta})
-	})
+func (c *Client) ListAllTools(params sobek.Value) (*ListAllToolsResult, error) {
+	tools, err := listAll(c, "ListAllTools", params, c.session.Tools)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list tools: %w", err)
 	}
 	return &ListAllToolsResult{Tools: tools}, nil
 }
 
-func (c *Client) CallTool(r mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	return call(c, "CallTool", func(ctx context.Context) (*mcp.CallToolResult, error) {
-		return c.session.CallTool(ctx, &r)
-	})
+func (c *Client) CallTool(params sobek.Value) (*mcp.CallToolResult, error) {
+	return request(c, "CallTool", params, c.session.CallTool)
 }
 
-func (c *Client) ListResources(r mcp.ListResourcesParams) (*mcp.ListResourcesResult, error) {
-	return call(c, "ListResources", func(ctx context.Context) (*mcp.ListResourcesResult, error) {
-		return c.session.ListResources(ctx, &r)
-	})
-}
-
-func (c *Client) ReadResource(r mcp.ReadResourceParams) (*mcp.ReadResourceResult, error) {
-	return call(c, "ReadResource", func(ctx context.Context) (*mcp.ReadResourceResult, error) {
-		return c.session.ReadResource(ctx, &r)
-	})
-}
-
-func (c *Client) ListPrompts(r mcp.ListPromptsParams) (*mcp.ListPromptsResult, error) {
-	return call(c, "ListPrompts", func(ctx context.Context) (*mcp.ListPromptsResult, error) {
-		return c.session.ListPrompts(ctx, &r)
-	})
-}
-
-func (c *Client) GetPrompt(r mcp.GetPromptParams) (*mcp.GetPromptResult, error) {
-	return call(c, "GetPrompt", func(ctx context.Context) (*mcp.GetPromptResult, error) {
-		return c.session.GetPrompt(ctx, &r)
-	})
-}
-
-type ListAllResourcesParams struct {
-	Meta mcp.Meta
+func (c *Client) ListResources(params sobek.Value) (*mcp.ListResourcesResult, error) {
+	return request(c, "ListResources", params, c.session.ListResources)
 }
 
 type ListAllResourcesResult struct {
 	Resources []mcp.Resource
 }
 
-func (c *Client) ListAllResources(r ListAllResourcesParams) (*ListAllResourcesResult, error) {
-	resources, err := listAll(c, "ListAllResources", func(ctx context.Context) iter.Seq2[*mcp.Resource, error] {
-		return c.session.Resources(ctx, &mcp.ListResourcesParams{Meta: r.Meta})
-	})
+func (c *Client) ListAllResources(params sobek.Value) (*ListAllResourcesResult, error) {
+	resources, err := listAll(c, "ListAllResources", params, c.session.Resources)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list resources: %w", err)
 	}
 	return &ListAllResourcesResult{Resources: resources}, nil
 }
 
-type ListAllPromptsParams struct {
-	Meta mcp.Meta
+func (c *Client) ReadResource(params sobek.Value) (*mcp.ReadResourceResult, error) {
+	return request(c, "ReadResource", params, c.session.ReadResource)
 }
 
-type ListAllPromptsResult struct {
-	Prompts []mcp.Prompt
-}
-
-func (c *Client) ListAllPrompts(r ListAllPromptsParams) (*ListAllPromptsResult, error) {
-	prompts, err := listAll(c, "ListAllPrompts", func(ctx context.Context) iter.Seq2[*mcp.Prompt, error] {
-		return c.session.Prompts(ctx, &mcp.ListPromptsParams{Meta: r.Meta})
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to list prompts: %w", err)
-	}
-	return &ListAllPromptsResult{Prompts: prompts}, nil
-}
-
-func (c *Client) ListResourceTemplates(r mcp.ListResourceTemplatesParams) (*mcp.ListResourceTemplatesResult, error) {
-	return call(c, "ListResourceTemplates", func(ctx context.Context) (*mcp.ListResourceTemplatesResult, error) {
-		return c.session.ListResourceTemplates(ctx, &r)
-	})
-}
-
-type ListAllResourceTemplatesParams struct {
-	Meta mcp.Meta
+func (c *Client) ListResourceTemplates(params sobek.Value) (*mcp.ListResourceTemplatesResult, error) {
+	return request(c, "ListResourceTemplates", params, c.session.ListResourceTemplates)
 }
 
 type ListAllResourceTemplatesResult struct {
 	ResourceTemplates []mcp.ResourceTemplate
 }
 
-func (c *Client) ListAllResourceTemplates(r ListAllResourceTemplatesParams) (*ListAllResourceTemplatesResult, error) {
-	templates, err := listAll(c, "ListAllResourceTemplates", func(ctx context.Context) iter.Seq2[*mcp.ResourceTemplate, error] {
-		return c.session.ResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{Meta: r.Meta})
-	})
+func (c *Client) ListAllResourceTemplates(params sobek.Value) (*ListAllResourceTemplatesResult, error) {
+	templates, err := listAll(c, "ListAllResourceTemplates", params, c.session.ResourceTemplates)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list resource templates: %w", err)
 	}
 	return &ListAllResourceTemplatesResult{ResourceTemplates: templates}, nil
 }
 
-func (c *Client) Complete(r mcp.CompleteParams) (*mcp.CompleteResult, error) {
-	return call(c, "Complete", func(ctx context.Context) (*mcp.CompleteResult, error) {
-		return c.session.Complete(ctx, &r)
-	})
+func (c *Client) ListPrompts(params sobek.Value) (*mcp.ListPromptsResult, error) {
+	return request(c, "ListPrompts", params, c.session.ListPrompts)
+}
+
+type ListAllPromptsResult struct {
+	Prompts []mcp.Prompt
+}
+
+func (c *Client) ListAllPrompts(params sobek.Value) (*ListAllPromptsResult, error) {
+	prompts, err := listAll(c, "ListAllPrompts", params, c.session.Prompts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list prompts: %w", err)
+	}
+	return &ListAllPromptsResult{Prompts: prompts}, nil
+}
+
+func (c *Client) GetPrompt(params sobek.Value) (*mcp.GetPromptResult, error) {
+	return request(c, "GetPrompt", params, c.session.GetPrompt)
+}
+
+func (c *Client) Complete(params sobek.Value) (*mcp.CompleteResult, error) {
+	return request(c, "Complete", params, c.session.Complete)
 }
 
 // SetLoggingLevel asks the server for log messages at level or above.
-func (c *Client) SetLoggingLevel(r mcp.SetLoggingLevelParams) error {
-	_, err := call(c, "SetLoggingLevel", func(ctx context.Context) (struct{}, error) {
+func (c *Client) SetLoggingLevel(params sobek.Value) error {
+	_, err := request(c, "SetLoggingLevel", params, noResult(func(ctx context.Context, p *mcp.SetLoggingLevelParams) error {
 		if c.session.InitializeResult().ProtocolVersion >= statelessProtocolVersion {
 			// Servers ignore session log levels on these sessions.
-			return struct{}{}, fmt.Errorf("logging/setLevel needs protocol before %s; set %q in each request's _meta instead", statelessProtocolVersion, mcp.MetaKeyLogLevel)
+			return fmt.Errorf("logging/setLevel needs protocol before %s; set %q in each request's _meta instead", statelessProtocolVersion, mcp.MetaKeyLogLevel)
 		}
-		return struct{}{}, c.session.SetLoggingLevel(ctx, &r)
-	})
+		return c.session.SetLoggingLevel(ctx, p)
+	}))
 	return err
 }
 
-func (c *Client) Subscribe(r mcp.SubscribeParams) error {
-	_, err := call(c, "Subscribe", func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, c.session.Subscribe(ctx, &r)
-	})
+func (c *Client) Subscribe(params sobek.Value) error {
+	_, err := request(c, "Subscribe", params, noResult(c.session.Subscribe))
 	return err
 }
 
-func (c *Client) Unsubscribe(r mcp.UnsubscribeParams) error {
-	_, err := call(c, "Unsubscribe", func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, c.session.Unsubscribe(ctx, &r)
-	})
+func (c *Client) Unsubscribe(params sobek.Value) error {
+	_, err := request(c, "Unsubscribe", params, noResult(c.session.Unsubscribe))
 	return err
 }
 

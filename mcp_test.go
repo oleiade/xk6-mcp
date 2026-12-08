@@ -2,6 +2,7 @@ package compare
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -39,6 +40,10 @@ func newTestServer(opts *mcp.ServerOptions) *mcp.Server {
 		Name string `json:"name"`
 	}) (*mcp.CallToolResult, any, error) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "Hello " + args.Name}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{Name: "params"}, func(_ context.Context, req *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
+		b, err := json.Marshal(req.Params)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, err
 	})
 	mcp.AddTool(server, &mcp.Tool{Name: "wait"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		<-ctx.Done()
@@ -89,6 +94,8 @@ func TestClientMethods(t *testing.T) {
         if (client.readResource({uri: "file:///a"}).contents[0].text !== "content") throw new Error("template read failed");
         const completion = client.complete({ref: {type: "ref/resource", uri: "file:///{path}"}, argument: {name: "path", value: "k"}});
         if (completion.completion.values[0] !== "k6") throw new Error("complete failed: " + JSON.stringify(completion));
+        const sent = JSON.parse(client.callTool({name: "params", arguments: {a: 1}, _meta: {"example.com/key": "value"}}).content[0].text);
+        if (sent._meta["example.com/key"] !== "value" || "name" in sent._meta || "arguments" in sent._meta) throw new Error("bad _meta: " + JSON.stringify(sent));
         try {
           client.setLoggingLevel({level: "info"});
           if (stateless) throw new Error("setLoggingLevel worked on a stateless session");
