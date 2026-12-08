@@ -191,6 +191,23 @@ client.callTool({
 
 Request parameters use the MCP field names, such as `_meta`, `cursor` and `inputResponses`.
 
+#### What about sampling, elicitation and roots?
+
+Servers can ask the client for an LLM completion, for user input, or for its filesystem roots.
+The client answers every such request with the fixed value from its config:
+
+```javascript
+const client = new mcp.StreamableHTTPClient({
+    base_url: 'http://localhost:3001',
+    sampling: { role: 'assistant', model: 'k6', content: { type: 'text', text: 'Hello' } },
+    elicitation: { action: 'accept', content: { name: 'k6' } },
+    roots: [{ uri: 'file:///tmp', name: 'tmp' }],
+});
+```
+
+The client only advertises sampling and elicitation when you configure them.
+Protocol 2026-07-28 deprecates all three features, and carries them inside `callTool`, `getPrompt` and `readResource` round trips.
+
 #### What about metrics?
 
 The extension automatically tracks RED-style metrics for every MCP operation:
@@ -198,6 +215,7 @@ The extension automatically tracks RED-style metrics for every MCP operation:
 - `mcp_request_duration` (trend): Duration of each MCP request (in milliseconds).
 - `mcp_request_count` (counter): Number of MCP requests made.
 - `mcp_request_errors` (counter): Number of failed MCP requests.
+- `mcp_notification_count` (counter): Number of notifications received from the server.
 
-Each metric is tagged wit:
-- `method`: The MCP method called (e.g., `GetPrompt`, `ListTools`).
+Each metric is tagged with:
+- `method`: The MCP method called (e.g., `GetPrompt`, `ListTools`), or the notification received (e.g., `notifications/message`).

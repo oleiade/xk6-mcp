@@ -36,11 +36,13 @@ func (*MCP) NewModuleInstance(vu modules.VU) modules.Instance {
 	mcp_request_duration, _ := env.Registry.NewMetric("mcp_request_duration", metrics.Trend)
 	mcp_request_count, _ := env.Registry.NewMetric("mcp_request_count", metrics.Counter)
 	mcp_request_errors, _ := env.Registry.NewMetric("mcp_request_errors", metrics.Counter)
+	mcp_notification_count, _ := env.Registry.NewMetric("mcp_notification_count", metrics.Counter)
 
 	mcpMetrics := &mcpMetrics{
-		RequestDuration: mcp_request_duration,
-		RequestCount:    mcp_request_count,
-		RequestErrors:   mcp_request_errors,
+		RequestDuration:   mcp_request_duration,
+		RequestCount:      mcp_request_count,
+		RequestErrors:     mcp_request_errors,
+		NotificationCount: mcp_notification_count,
 	}
 
 	mcpMetrics.TagsAndMeta = &metrics.TagsAndMeta{
@@ -62,9 +64,10 @@ type MCPInstance struct {
 }
 
 type mcpMetrics struct {
-	RequestDuration *metrics.Metric
-	RequestCount    *metrics.Metric
-	RequestErrors   *metrics.Metric
+	RequestDuration   *metrics.Metric
+	RequestCount      *metrics.Metric
+	RequestErrors     *metrics.Metric
+	NotificationCount *metrics.Metric
 
 	TagsAndMeta *metrics.TagsAndMeta
 }
@@ -84,6 +87,13 @@ type ClientConfig struct {
 	// ProtocolVersion pins the MCP protocol version. Defaults to the latest
 	// version both peers support.
 	ProtocolVersion string
+
+	// Roots, Sampling and Elicitation answer server-to-client requests with
+	// fixed values: the roots list, the sampling/createMessage result and the
+	// elicitation/create result.
+	Roots       any
+	Sampling    any
+	Elicitation any
 
 	// Timeout bounds the connection and each request. It takes milliseconds or
 	// a duration string such as "10s". Defaults to 60s.
@@ -192,6 +202,69 @@ func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(r)
 }
 
+// newClient builds an SDK client that answers server requests from cfg and
+// counts server notifications.
+func (m *MCPInstance) newClient(cfg ClientConfig) (*mcp.Client, error) {
+	opts := &mcp.ClientOptions{
+		LoggingMessageHandler: func(context.Context, *mcp.LoggingMessageRequest) {
+			m.countNotification("notifications/message")
+		},
+		ProgressNotificationHandler: func(context.Context, *mcp.ProgressNotificationClientRequest) {
+			m.countNotification("notifications/progress")
+		},
+		ResourceUpdatedHandler: func(context.Context, *mcp.ResourceUpdatedNotificationRequest) {
+			m.countNotification("notifications/resources/updated")
+		},
+		ElicitationCompleteHandler: func(context.Context, *mcp.ElicitationCompleteNotificationRequest) {
+			m.countNotification("notifications/elicitation/complete")
+		},
+	}
+	if cfg.Sampling != nil {
+		var res mcp.CreateMessageResult
+		if err := decodeJSON(cfg.Sampling, &res); err != nil {
+			return nil, fmt.Errorf("invalid sampling: %w", err)
+		}
+		opts.CreateMessageHandler = func(context.Context, *mcp.CreateMessageRequest) (*mcp.CreateMessageResult, error) {
+			return &res, nil
+		}
+	}
+	if cfg.Elicitation != nil {
+		var res mcp.ElicitResult
+		if err := decodeJSON(cfg.Elicitation, &res); err != nil {
+			return nil, fmt.Errorf("invalid elicitation: %w", err)
+		}
+		opts.ElicitationHandler = func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			return &res, nil
+		}
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "k6", Version: "1.0.0"}, opts)
+	if cfg.Roots != nil {
+		var roots []*mcp.Root
+		if err := decodeJSON(cfg.Roots, &roots); err != nil {
+			return nil, fmt.Errorf("invalid roots: %w", err)
+		}
+		client.AddRoots(roots...)
+	}
+	return client, nil
+}
+
+// countNotification records a server notification. SDK goroutines call it,
+// outside the VU's event loop.
+func (m *MCPInstance) countNotification(method string) {
+	state := m.vu.State()
+	if state == nil {
+		return
+	}
+	metrics.PushIfNotDone(m.vu.Context(), state.Samples, metrics.Sample{
+		TimeSeries: metrics.TimeSeries{
+			Metric: m.metrics.NotificationCount,
+			Tags:   state.Tags.GetCurrentValues().Tags.With("method", method),
+		},
+		Time:  time.Now(),
+		Value: 1,
+	})
+}
+
 func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, cfg ClientConfig) *sobek.Object {
 	timeout := defaultTimeout
 	if cfg.Timeout != nil {
@@ -201,12 +274,15 @@ func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, cfg Cl
 		}
 	}
 
+	client, err := m.newClient(cfg)
+	if err != nil {
+		common.Throw(rt, err)
+	}
+
 	// The session keeps using ctx after Connect, so stop the timer instead of
 	// using context.WithTimeout.
 	ctx, cancel := context.WithCancel(m.vu.Context())
 	timer := time.AfterFunc(timeout, cancel)
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "k6", Version: "1.0.0"}, nil)
 	session, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: cfg.ProtocolVersion})
 	timer.Stop()
 	if err == nil && ctx.Err() != nil {
@@ -243,14 +319,19 @@ func decode[P any](v sobek.Value) (*P, error) {
 	if common.IsNullish(v) {
 		return p, nil
 	}
-	b, err := json.Marshal(v.Export())
-	if err != nil {
-		return nil, fmt.Errorf("invalid params: %w", err)
-	}
-	if err := json.Unmarshal(b, p); err != nil {
+	if err := decodeJSON(v.Export(), p); err != nil {
 		return nil, fmt.Errorf("invalid params: %w", err)
 	}
 	return p, nil
+}
+
+// decodeJSON converts an exported script value to dst through its JSON form.
+func decodeJSON(v, dst any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, dst)
 }
 
 // request decodes params and runs fn as one measured MCP request.

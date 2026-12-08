@@ -45,6 +45,33 @@ func newTestServer(opts *mcp.ServerOptions) *mcp.Server {
 		b, err := json.Marshal(req.Params)
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, err
 	})
+	// ask uses multi round-trip requests, which the SDK bridges to server
+	// requests for legacy clients.
+	mcp.AddTool(server, &mcp.Tool{Name: "ask"}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		responses := req.Params.InputResponses
+		if len(responses) == 0 {
+			return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{
+				"sample": &mcp.CreateMessageParams{MaxTokens: 1, Messages: []*mcp.SamplingMessage{{Role: "user", Content: &mcp.TextContent{Text: "hi"}}}},
+				"elicit": &mcp.ElicitParams{Message: "name?", RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}}},
+				"roots":  &mcp.ListRootsParams{},
+			}}, nil, nil
+		}
+		if err := req.Session.Log(ctx, &mcp.LoggingMessageParams{Level: "info", Data: "asked"}); err != nil {
+			return nil, nil, err
+		}
+		// The SDK may hand a sampling response over in its tools-capable form.
+		var sampled string
+		switch r := responses["sample"].(type) {
+		case *mcp.CreateMessageResult:
+			sampled = r.Content.(*mcp.TextContent).Text
+		case *mcp.CreateMessageWithToolsResult:
+			sampled = r.Content[0].(*mcp.TextContent).Text
+		}
+		elicited := responses["elicit"].(*mcp.ElicitResult)
+		roots := responses["roots"].(*mcp.ListRootsResult)
+		text := fmt.Sprintf("%s %s %s %v", sampled, elicited.Action, elicited.Content["name"], roots.Roots[0].URI)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
+	})
 	mcp.AddTool(server, &mcp.Tool{Name: "wait"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		<-ctx.Done()
 		return nil, nil, ctx.Err()
@@ -60,12 +87,13 @@ func sse(server *mcp.Server) http.Handler {
 	return mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return server }, nil)
 }
 
-// runScript runs code against a fresh VU, with the URL of handler in the url global.
-func runScript(t *testing.T, handler http.Handler, code string) {
+// runScript runs code against a fresh VU, with the URL of handler in the url
+// global, and returns the samples it emitted.
+func runScript(t *testing.T, handler http.Handler, code string) chan metrics.SampleContainer {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	rt, _, _ := newTestRuntime(t, ctx)
+	rt, _, samples := newTestRuntime(t, ctx)
 	httpServer := httptest.NewServer(handler)
 	t.Cleanup(httpServer.Close)
 	if err := rt.Set("url", httpServer.URL); err != nil {
@@ -74,6 +102,7 @@ func runScript(t *testing.T, handler http.Handler, code string) {
 	if _, err := rt.RunString(code); err != nil {
 		t.Fatal(err)
 	}
+	return samples
 }
 
 func TestClientMethods(t *testing.T) {
@@ -300,4 +329,43 @@ func TestDiscover(t *testing.T) {
     } catch (e) {
       if (!String(e).includes("only supported in protocol version")) throw e;
     }`)
+}
+
+func TestServerRequests(t *testing.T) {
+	t.Parallel()
+	for name, handler := range map[string]http.Handler{
+		"Legacy":    streamable(testServer()),
+		"Stateless": mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return testServer() }, &mcp.StreamableHTTPOptions{Stateless: true}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			samples := runScript(t, handler, `
+        const stateless = `+fmt.Sprint(name == "Stateless")+`;
+        const client = new StreamableHTTPClient({
+          base_url: url,
+          sampling: {role: "assistant", model: "k6", content: {type: "text", text: "sampled"}},
+          elicitation: {action: "accept", content: {name: "k6"}},
+          roots: [{uri: "file:///tmp", name: "tmp"}],
+        });
+        if (!stateless) client.setLoggingLevel({level: "info"});
+        const params = {name: "ask"};
+        if (stateless) params._meta = {"io.modelcontextprotocol/logLevel": "info"};
+        const text = client.callTool(params).content[0].text;
+        if (text !== "sampled accept k6 file:///tmp") throw new Error("server requests failed: " + text);`)
+			// Notifications arrive on SDK goroutines, possibly after the call returns.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				select {
+				case container := <-samples:
+					for _, sample := range container.GetSamples() {
+						if method, _ := sample.Tags.Get("method"); sample.Metric.Name == "mcp_notification_count" && method == "notifications/message" {
+							return
+						}
+					}
+				case <-time.After(time.Until(deadline)):
+					t.Fatal("log notification not counted")
+				}
+			}
+		})
+	}
 }
