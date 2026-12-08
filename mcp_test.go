@@ -34,13 +34,21 @@ func testServer() *mcp.Server {
 	return server
 }
 
-// runScript runs code against a fresh VU whose client connects to server over Streamable HTTP.
-func runScript(t *testing.T, server *mcp.Server, code string) {
+func streamable(server *mcp.Server) http.Handler {
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+}
+
+func sse(server *mcp.Server) http.Handler {
+	return mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return server }, nil)
+}
+
+// runScript runs code against a fresh VU, with the URL of handler in the url global.
+func runScript(t *testing.T, handler http.Handler, code string) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	rt, _, _ := newTestRuntime(t, ctx)
-	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	httpServer := httptest.NewServer(handler)
 	t.Cleanup(httpServer.Close)
 	if err := rt.Set("url", httpServer.URL); err != nil {
 		t.Fatal(err)
@@ -52,7 +60,7 @@ func runScript(t *testing.T, server *mcp.Server, code string) {
 
 func TestTimeout(t *testing.T) {
 	t.Parallel()
-	runScript(t, testServer(), `
+	runScript(t, streamable(testServer()), `
     for (const timeout of [0, "-1s", "soon"]) {
       try {
         new StreamableHTTPClient({base_url: url, timeout});
@@ -187,6 +195,32 @@ func TestClients(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("session did not close after VU cancellation")
 			}
+		})
+	}
+}
+
+func TestHeaders(t *testing.T) {
+	t.Parallel()
+	for name, handler := range map[string]http.Handler{"SSEClient": sse(testServer()), "StreamableHTTPClient": streamable(testServer())} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			authenticated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get("X-Tenant") != "k6" {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+				handler.ServeHTTP(w, r)
+			})
+			runScript(t, authenticated, fmt.Sprintf(`
+        try {
+          new %[1]s({base_url: url, timeout: "5s"});
+          throw new Error("connected without headers");
+        } catch (e) {
+          if (String(e).includes("without headers")) throw e;
+        }
+        const client = new %[1]s({base_url: url, headers: {Authorization: "Bearer secret", "x-tenant": "k6"}});
+        if (!client.ping()) throw new Error("ping failed");
+        if (client.callTool({name: "greet", arguments: {name: "k6"}}).content[0].text !== "Hello k6") throw new Error("call failed");`, name))
 		})
 	}
 }

@@ -100,6 +100,18 @@ const client = new mcp.StreamableHTTPClient({
 });
 ```
 
+#### What about authentication?
+
+SSE and Streamable HTTP clients send the `headers` option on every request.
+Use it for bearer tokens, API keys, or any other header your server expects:
+
+```javascript
+const client = new mcp.StreamableHTTPClient({
+    base_url: 'http://localhost:3001',
+    headers: { Authorization: `Bearer ${__ENV.MCP_TOKEN}` },
+});
+```
+
 #### What about timeouts?
 
 Every client accepts a `timeout` option.

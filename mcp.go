@@ -78,6 +78,7 @@ type ClientConfig struct {
 
 	// SSE and Streamable HTTP
 	BaseURL string
+	Headers map[string]string
 
 	// Timeout bounds the connection and each request. It takes milliseconds or
 	// a duration string such as "10s". Defaults to 60s.
@@ -132,7 +133,7 @@ func (m *MCPInstance) newSSEClient(c sobek.ConstructorCall, rt *sobek.Runtime) *
 
 	return m.connect(rt, &mcp.SSEClientTransport{
 		Endpoint:   cfg.BaseURL,
-		HTTPClient: m.newk6HTTPClient(),
+		HTTPClient: m.newk6HTTPClient(cfg.Headers),
 	}, cfg)
 }
 
@@ -144,27 +145,46 @@ func (m *MCPInstance) newStreamableHTTPClient(c sobek.ConstructorCall, rt *sobek
 
 	return m.connect(rt, &mcp.StreamableClientTransport{
 		Endpoint:   cfg.BaseURL,
-		HTTPClient: m.newk6HTTPClient(),
+		HTTPClient: m.newk6HTTPClient(cfg.Headers),
 	}, cfg)
 }
 
-func (m *MCPInstance) newk6HTTPClient() *http.Client {
+func (m *MCPInstance) newk6HTTPClient(headers map[string]string) *http.Client {
 	var tlsConfig *tls.Config
 	if m.vu.State().TLSConfig != nil {
 		tlsConfig = m.vu.State().TLSConfig.Clone()
 		tlsConfig.NextProtos = []string{"http/1.1"}
 	}
 
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext:       m.vu.State().Dialer.DialContext,
-			Proxy:             http.ProxyFromEnvironment,
-			TLSClientConfig:   tlsConfig,
-			DisableKeepAlives: m.vu.State().Options.NoConnectionReuse.ValueOrZero() || m.vu.State().Options.NoVUConnectionReuse.ValueOrZero(),
-		},
+	var transport http.RoundTripper = &http.Transport{
+		DialContext:       m.vu.State().Dialer.DialContext,
+		Proxy:             http.ProxyFromEnvironment,
+		TLSClientConfig:   tlsConfig,
+		DisableKeepAlives: m.vu.State().Options.NoConnectionReuse.ValueOrZero() || m.vu.State().Options.NoVUConnectionReuse.ValueOrZero(),
+	}
+	if len(headers) > 0 {
+		h := http.Header{}
+		for k, v := range headers {
+			h.Set(k, v)
+		}
+		transport = headerTransport{base: transport, headers: h}
 	}
 
-	return httpClient
+	return &http.Client{Transport: transport}
+}
+
+// headerTransport adds fixed headers, such as Authorization, to every request.
+type headerTransport struct {
+	base    http.RoundTripper
+	headers http.Header
+}
+
+func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	for k, v := range t.headers {
+		r.Header[k] = v
+	}
+	return t.base.RoundTrip(r)
 }
 
 func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, cfg ClientConfig) *sobek.Object {
