@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"iter"
 	"net/http"
 	"os"
 	"os/exec"
@@ -14,7 +15,6 @@ import (
 	"github.com/sirupsen/logrus"
 	"go.k6.io/k6/v2/js/common"
 	"go.k6.io/k6/v2/js/modules"
-	"go.k6.io/k6/v2/lib"
 	"go.k6.io/k6/v2/metrics"
 )
 
@@ -84,8 +84,8 @@ type ClientConfig struct {
 type Client struct {
 	session *mcp.ClientSession
 
-	k6_state *lib.State
-	metrics  *mcpMetrics
+	vu      modules.VU
+	metrics *mcpMetrics
 }
 
 // Exports defines the JavaScript-accessible functions
@@ -114,19 +114,7 @@ func (m *MCPInstance) newStdioClient(c sobek.ConstructorCall, rt *sobek.Runtime)
 		cmd.Stderr = os.Stderr
 	}
 
-	transport := &mcp.CommandTransport{Command: cmd}
-
-	clientObj := m.connect(rt, transport, false)
-	var client *Client
-	if err := rt.ExportTo(clientObj, &client); err != nil {
-		common.Throw(rt, fmt.Errorf("failed to extract Client: %w", err))
-	}
-
-	return rt.ToValue(&Client{
-		session:  client.session,
-		k6_state: m.vu.State(),
-		metrics:  m.metrics,
-	}).ToObject(rt)
+	return m.connect(rt, &mcp.CommandTransport{Command: cmd}, false)
 }
 
 func (m *MCPInstance) newSSEClient(c sobek.ConstructorCall, rt *sobek.Runtime) *sobek.Object {
@@ -135,22 +123,10 @@ func (m *MCPInstance) newSSEClient(c sobek.ConstructorCall, rt *sobek.Runtime) *
 		common.Throw(rt, fmt.Errorf("invalid config: %w", err))
 	}
 
-	transport := &mcp.SSEClientTransport{
+	return m.connect(rt, &mcp.SSEClientTransport{
 		Endpoint:   cfg.BaseURL,
 		HTTPClient: m.newk6HTTPClient(),
-	}
-
-	clientObj := m.connect(rt, transport, true)
-	var client *Client
-	if err := rt.ExportTo(clientObj, &client); err != nil {
-		common.Throw(rt, fmt.Errorf("failed to extract Client: %w", err))
-	}
-
-	return rt.ToValue(&Client{
-		session:  client.session,
-		k6_state: m.vu.State(),
-		metrics:  m.metrics,
-	}).ToObject(rt)
+	}, true)
 }
 
 func (m *MCPInstance) newStreamableHTTPClient(c sobek.ConstructorCall, rt *sobek.Runtime) *sobek.Object {
@@ -159,22 +135,10 @@ func (m *MCPInstance) newStreamableHTTPClient(c sobek.ConstructorCall, rt *sobek
 		common.Throw(rt, fmt.Errorf("invalid config: %w", err))
 	}
 
-	transport := &mcp.StreamableClientTransport{
+	return m.connect(rt, &mcp.StreamableClientTransport{
 		Endpoint:   cfg.BaseURL,
 		HTTPClient: m.newk6HTTPClient(),
-	}
-
-	clientObj := m.connect(rt, transport, false)
-	var client *Client
-	if err := rt.ExportTo(clientObj, &client); err != nil {
-		common.Throw(rt, fmt.Errorf("failed to extract Client: %w", err))
-	}
-
-	return rt.ToValue(&Client{
-		session:  client.session,
-		k6_state: m.vu.State(),
-		metrics:  m.metrics,
-	}).ToObject(rt)
+	}, false)
 }
 
 func (m *MCPInstance) newk6HTTPClient() *http.Client {
@@ -222,16 +186,44 @@ func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, isSSE 
 		_ = session.Close()
 	})
 
-	return rt.ToValue(&Client{session: session}).ToObject(rt)
+	return rt.ToValue(&Client{session: session, vu: m.vu, metrics: m.metrics}).ToObject(rt)
+}
+
+// call runs one MCP request bound to the VU context and records its metrics.
+func call[R any](c *Client, method string, fn func(context.Context) (R, error)) (R, error) {
+	start := time.Now()
+	res, err := fn(c.vu.Context())
+	pushRequestMetrics(c, method, time.Since(start), err)
+	return res, err
+}
+
+// listAll drains a paginated SDK iterator into a non-nil slice.
+func listAll[T any](c *Client, method string, items func(context.Context) iter.Seq2[*T, error]) ([]T, error) {
+	return call(c, method, func(ctx context.Context) ([]T, error) {
+		all := []T{}
+		for item, err := range items(ctx) {
+			if err != nil {
+				return nil, err
+			}
+			if item != nil {
+				all = append(all, *item)
+			}
+		}
+		return all, nil
+	})
 }
 
 func (c *Client) Ping() bool {
-	err := c.session.Ping(context.Background(), &mcp.PingParams{})
+	_, err := call(c, "Ping", func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, c.session.Ping(ctx, &mcp.PingParams{})
+	})
 	return err == nil
 }
 
 func (c *Client) ListTools(r mcp.ListToolsParams) (*mcp.ListToolsResult, error) {
-	return c.session.ListTools(context.Background(), &r)
+	return call(c, "ListTools", func(ctx context.Context) (*mcp.ListToolsResult, error) {
+		return c.session.ListTools(ctx, &r)
+	})
 }
 
 type ListAllToolsParams struct {
@@ -243,80 +235,43 @@ type ListAllToolsResult struct {
 }
 
 func (c *Client) ListAllTools(r ListAllToolsParams) (*ListAllToolsResult, error) {
-	if r.Meta == nil {
-		r.Meta = mcp.Meta{}
-	}
-
-	var allTools []mcp.Tool
-	cursor := ""
-	start := time.Now()
-	var err error
-	for {
-		params := &mcp.ListToolsParams{Meta: r.Meta}
-		if cursor != "" {
-			params.Cursor = cursor
-		}
-		var result *mcp.ListToolsResult
-		result, err = c.session.ListTools(context.Background(), params)
-		if err != nil {
-			break
-		}
-
-		for _, t := range result.Tools {
-			if t != nil {
-				allTools = append(allTools, *t)
-			}
-		}
-
-		if result.NextCursor == "" {
-			break
-		}
-		cursor = result.NextCursor
-	}
-
-	pushRequestMetrics(c, "ListAllTools", time.Since(start), err)
+	tools, err := listAll(c, "ListAllTools", func(ctx context.Context) iter.Seq2[*mcp.Tool, error] {
+		return c.session.Tools(ctx, &mcp.ListToolsParams{Meta: r.Meta})
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list tools: %w", err)
 	}
-
-	return &ListAllToolsResult{
-		Tools: allTools,
-	}, nil
+	return &ListAllToolsResult{Tools: tools}, nil
 }
 
 func (c *Client) CallTool(r mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	start := time.Now()
-	result, err := c.session.CallTool(context.Background(), &r)
-	pushRequestMetrics(c, "CallTool", time.Since(start), err)
-	return result, err
+	return call(c, "CallTool", func(ctx context.Context) (*mcp.CallToolResult, error) {
+		return c.session.CallTool(ctx, &r)
+	})
 }
 
 func (c *Client) ListResources(r mcp.ListResourcesParams) (*mcp.ListResourcesResult, error) {
-	start := time.Now()
-	res, err := c.session.ListResources(context.Background(), &r)
-	pushRequestMetrics(c, "ListResources", time.Since(start), err)
-	return res, err
+	return call(c, "ListResources", func(ctx context.Context) (*mcp.ListResourcesResult, error) {
+		return c.session.ListResources(ctx, &r)
+	})
 }
 
 func (c *Client) ReadResource(r mcp.ReadResourceParams) (*mcp.ReadResourceResult, error) {
-	start := time.Now()
-	res, err := c.session.ReadResource(context.Background(), &r)
-	pushRequestMetrics(c, "ReadResource", time.Since(start), err)
-	return res, err
+	return call(c, "ReadResource", func(ctx context.Context) (*mcp.ReadResourceResult, error) {
+		return c.session.ReadResource(ctx, &r)
+	})
 }
 
 func (c *Client) ListPrompts(r mcp.ListPromptsParams) (*mcp.ListPromptsResult, error) {
-	start := time.Now()
-	res, err := c.session.ListPrompts(context.Background(), &r)
-	pushRequestMetrics(c, "ListPrompts", time.Since(start), err)
-	return res, err
+	return call(c, "ListPrompts", func(ctx context.Context) (*mcp.ListPromptsResult, error) {
+		return c.session.ListPrompts(ctx, &r)
+	})
 }
 
 func (c *Client) GetPrompt(r mcp.GetPromptParams) (*mcp.GetPromptResult, error) {
-	start := time.Now()
-	res, err := c.session.GetPrompt(context.Background(), &r)
-	pushRequestMetrics(c, "GetPrompt", time.Since(start), err)
-	return res, err
+	return call(c, "GetPrompt", func(ctx context.Context) (*mcp.GetPromptResult, error) {
+		return c.session.GetPrompt(ctx, &r)
+	})
 }
 
 type ListAllResourcesParams struct {
@@ -328,45 +283,13 @@ type ListAllResourcesResult struct {
 }
 
 func (c *Client) ListAllResources(r ListAllResourcesParams) (*ListAllResourcesResult, error) {
-	if r.Meta == nil {
-		r.Meta = mcp.Meta{}
-	}
-
-	var allResources []mcp.Resource
-	cursor := ""
-	start := time.Now()
-	var err error
-	for {
-		params := &mcp.ListResourcesParams{Meta: r.Meta}
-		if cursor != "" {
-			params.Cursor = cursor
-		}
-		var result *mcp.ListResourcesResult
-		result, err = c.session.ListResources(context.Background(), params)
-		if err != nil {
-			break
-		}
-
-		for _, res := range result.Resources {
-			if res != nil {
-				allResources = append(allResources, *res)
-			}
-		}
-
-		if result.NextCursor == "" {
-			break
-		}
-		cursor = result.NextCursor
-	}
-
-	pushRequestMetrics(c, "ListAllResources", time.Since(start), err)
+	resources, err := listAll(c, "ListAllResources", func(ctx context.Context) iter.Seq2[*mcp.Resource, error] {
+		return c.session.Resources(ctx, &mcp.ListResourcesParams{Meta: r.Meta})
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list resources: %w", err)
 	}
-
-	return &ListAllResourcesResult{
-		Resources: allResources,
-	}, nil
+	return &ListAllResourcesResult{Resources: resources}, nil
 }
 
 type ListAllPromptsParams struct {
@@ -378,52 +301,20 @@ type ListAllPromptsResult struct {
 }
 
 func (c *Client) ListAllPrompts(r ListAllPromptsParams) (*ListAllPromptsResult, error) {
-	if r.Meta == nil {
-		r.Meta = mcp.Meta{}
-	}
-
-	var allPrompts []mcp.Prompt
-	cursor := ""
-	start := time.Now()
-	var err error
-	for {
-		params := &mcp.ListPromptsParams{Meta: r.Meta}
-		if cursor != "" {
-			params.Cursor = cursor
-		}
-		var result *mcp.ListPromptsResult
-		result, err = c.session.ListPrompts(context.Background(), params)
-		if err != nil {
-			break
-		}
-
-		for _, p := range result.Prompts {
-			if p != nil {
-				allPrompts = append(allPrompts, *p)
-			}
-		}
-
-		if result.NextCursor == "" {
-			break
-		}
-		cursor = result.NextCursor
-	}
-
-	pushRequestMetrics(c, "ListAllPrompts", time.Since(start), err)
+	prompts, err := listAll(c, "ListAllPrompts", func(ctx context.Context) iter.Seq2[*mcp.Prompt, error] {
+		return c.session.Prompts(ctx, &mcp.ListPromptsParams{Meta: r.Meta})
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list prompts: %w", err)
 	}
-
-	return &ListAllPromptsResult{
-		Prompts: allPrompts,
-	}, nil
+	return &ListAllPromptsResult{Prompts: prompts}, nil
 }
 
 func pushRequestMetrics(client *Client, method string, duration time.Duration, err error) {
-	metrics.PushIfNotDone(context.Background(), client.k6_state.Samples, metrics.Sample{
+	metrics.PushIfNotDone(client.vu.Context(), client.vu.State().Samples, metrics.Sample{
 		TimeSeries: metrics.TimeSeries{
 			Metric: client.metrics.RequestDuration,
-			Tags: client.k6_state.Tags.GetCurrentValues().Tags.With(
+			Tags: client.vu.State().Tags.GetCurrentValues().Tags.With(
 				"method", method,
 			),
 		},
@@ -431,10 +322,10 @@ func pushRequestMetrics(client *Client, method string, duration time.Duration, e
 		Value: float64(duration) / float64(time.Millisecond),
 	})
 
-	metrics.PushIfNotDone(context.Background(), client.k6_state.Samples, metrics.Sample{
+	metrics.PushIfNotDone(client.vu.Context(), client.vu.State().Samples, metrics.Sample{
 		TimeSeries: metrics.TimeSeries{
 			Metric: client.metrics.RequestCount,
-			Tags: client.k6_state.Tags.GetCurrentValues().Tags.With(
+			Tags: client.vu.State().Tags.GetCurrentValues().Tags.With(
 				"method", method,
 			),
 		},
@@ -443,10 +334,10 @@ func pushRequestMetrics(client *Client, method string, duration time.Duration, e
 	})
 
 	if err != nil {
-		metrics.PushIfNotDone(context.Background(), client.k6_state.Samples, metrics.Sample{
+		metrics.PushIfNotDone(client.vu.Context(), client.vu.State().Samples, metrics.Sample{
 			TimeSeries: metrics.TimeSeries{
 				Metric: client.metrics.RequestErrors,
-				Tags: client.k6_state.Tags.GetCurrentValues().Tags.With(
+				Tags: client.vu.State().Tags.GetCurrentValues().Tags.With(
 					"method", method,
 				),
 			},

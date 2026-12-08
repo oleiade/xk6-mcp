@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -39,6 +40,43 @@ func TestMCPServer(t *testing.T) {
 	os.Exit(0)
 }
 
+// newTestRuntime returns a runtime exposing the module exports to a VU in its run phase.
+func newTestRuntime(t *testing.T, ctx context.Context) (*sobek.Runtime, *metrics.Registry, chan metrics.SampleContainer) {
+	t.Helper()
+	registry := metrics.NewRegistry()
+	rt := sobek.New()
+	rt.SetFieldNameMapper(common.FieldNameMapper{})
+	vu := &modulestest.VU{CtxField: ctx, RuntimeField: rt, InitEnvField: &common.InitEnvironment{TestPreInitState: &lib.TestPreInitState{Registry: registry, Logger: logrus.New()}}}
+	instance := (&MCP{}).NewModuleInstance(vu)
+	vu.InitEnvField = nil
+	samples := make(chan metrics.SampleContainer, 100)
+	vu.StateField = &lib.State{Dialer: &net.Dialer{}, Samples: samples, Tags: lib.NewVUStateTags(registry.RootTagSet())}
+	for name, constructor := range instance.Exports().Named {
+		if err := rt.Set(name, constructor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return rt, registry, samples
+}
+
+// requestMethods drains samples and returns the method tag of each mcp_request_count sample.
+func requestMethods(samples chan metrics.SampleContainer) []string {
+	var methods []string
+	for {
+		select {
+		case container := <-samples:
+			for _, sample := range container.GetSamples() {
+				if sample.Metric.Name == "mcp_request_count" {
+					method, _ := sample.Tags.Get("method")
+					methods = append(methods, method)
+				}
+			}
+		default:
+			return methods
+		}
+	}
+}
+
 func TestClients(t *testing.T) {
 	server := testServer()
 	emptyServer := mcp.NewServer(&mcp.Implementation{Name: "empty", Version: "1"}, nil)
@@ -56,18 +94,7 @@ func TestClients(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			registry := metrics.NewRegistry()
-			rt := sobek.New()
-			rt.SetFieldNameMapper(common.FieldNameMapper{})
-			vu := &modulestest.VU{CtxField: ctx, RuntimeField: rt, InitEnvField: &common.InitEnvironment{TestPreInitState: &lib.TestPreInitState{Registry: registry, Logger: logrus.New()}}}
-			instance := (&MCP{}).NewModuleInstance(vu)
-			vu.InitEnvField = nil
-			vu.StateField = &lib.State{Dialer: &net.Dialer{}, Samples: make(chan metrics.SampleContainer, 100), Tags: lib.NewVUStateTags(registry.RootTagSet())}
-			for name, constructor := range instance.Exports().Named {
-				if err := rt.Set(name, constructor); err != nil {
-					t.Fatal(err)
-				}
-			}
+			rt, registry, samples := newTestRuntime(t, ctx)
 			config := fmt.Sprintf(`{path: %q, args: ["-test.run=^TestMCPServer$"], env: {MCP_TEST_SERVER: "1"}}`, os.Args[0])
 			if tc.handler != nil {
 				httpServer := httptest.NewServer(tc.handler)
@@ -98,6 +125,13 @@ func TestClients(t *testing.T) {
 				client.metrics.RequestCount != registry.Get("mcp_request_count") ||
 				client.metrics.RequestErrors != registry.Get("mcp_request_errors") {
 				t.Fatal("client metrics belong to a different registry")
+			}
+			wantMethods := []string{"Ping", "ListAllTools", "CallTool"}
+			if tc.empty {
+				wantMethods = []string{"Ping", "ListAllTools", "ListAllResources", "ListAllPrompts"}
+			}
+			if got := requestMethods(samples); !slices.Equal(got, wantMethods) {
+				t.Fatalf("recorded methods %v, want %v", got, wantMethods)
 			}
 			cancel()
 			done := make(chan struct{})
