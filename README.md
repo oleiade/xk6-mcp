@@ -100,6 +100,19 @@ const client = new mcp.StreamableHTTPClient({
 });
 ```
 
+#### What about timeouts?
+
+Every client accepts a `timeout` option.
+It bounds the connection and each request, and defaults to `60s`.
+It takes milliseconds or a duration string:
+
+```javascript
+const client = new mcp.StreamableHTTPClient({
+    base_url: 'http://localhost:3001',
+    timeout: '10s',
+});
+```
+
 #### What about pagination?
 
 The extension offers two ways to list resources, tools, and prompts:

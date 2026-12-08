@@ -15,6 +15,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"go.k6.io/k6/v2/js/common"
 	"go.k6.io/k6/v2/js/modules"
+	"go.k6.io/k6/v2/lib/types"
 	"go.k6.io/k6/v2/metrics"
 )
 
@@ -77,8 +78,13 @@ type ClientConfig struct {
 
 	// SSE and Streamable HTTP
 	BaseURL string
-	Timeout time.Duration
+
+	// Timeout bounds the connection and each request. It takes milliseconds or
+	// a duration string such as "10s". Defaults to 60s.
+	Timeout any
 }
+
+const defaultTimeout = 60 * time.Second
 
 // Client wraps an MCP client session
 type Client struct {
@@ -86,6 +92,7 @@ type Client struct {
 
 	vu      modules.VU
 	metrics *mcpMetrics
+	timeout time.Duration
 }
 
 // Exports defines the JavaScript-accessible functions
@@ -114,7 +121,7 @@ func (m *MCPInstance) newStdioClient(c sobek.ConstructorCall, rt *sobek.Runtime)
 		cmd.Stderr = os.Stderr
 	}
 
-	return m.connect(rt, &mcp.CommandTransport{Command: cmd}, false)
+	return m.connect(rt, &mcp.CommandTransport{Command: cmd}, cfg)
 }
 
 func (m *MCPInstance) newSSEClient(c sobek.ConstructorCall, rt *sobek.Runtime) *sobek.Object {
@@ -126,7 +133,7 @@ func (m *MCPInstance) newSSEClient(c sobek.ConstructorCall, rt *sobek.Runtime) *
 	return m.connect(rt, &mcp.SSEClientTransport{
 		Endpoint:   cfg.BaseURL,
 		HTTPClient: m.newk6HTTPClient(),
-	}, true)
+	}, cfg)
 }
 
 func (m *MCPInstance) newStreamableHTTPClient(c sobek.ConstructorCall, rt *sobek.Runtime) *sobek.Object {
@@ -138,7 +145,7 @@ func (m *MCPInstance) newStreamableHTTPClient(c sobek.ConstructorCall, rt *sobek
 	return m.connect(rt, &mcp.StreamableClientTransport{
 		Endpoint:   cfg.BaseURL,
 		HTTPClient: m.newk6HTTPClient(),
-	}, false)
+	}, cfg)
 }
 
 func (m *MCPInstance) newk6HTTPClient() *http.Client {
@@ -160,19 +167,24 @@ func (m *MCPInstance) newk6HTTPClient() *http.Client {
 	return httpClient
 }
 
-func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, isSSE bool) *sobek.Object {
-	ctx, cancel := context.WithCancel(m.vu.Context())
-	var timer *time.Timer
-	if !isSSE {
-		timer = time.AfterFunc(30*time.Second, cancel)
+func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, cfg ClientConfig) *sobek.Object {
+	timeout := defaultTimeout
+	if cfg.Timeout != nil {
+		var err error
+		if timeout, err = types.GetDurationValue(cfg.Timeout); err != nil || timeout <= 0 {
+			common.Throw(rt, fmt.Errorf("invalid timeout %v: must be a positive duration", cfg.Timeout))
+		}
 	}
+
+	// The session keeps using ctx after Connect, so stop the timer instead of
+	// using context.WithTimeout.
+	ctx, cancel := context.WithCancel(m.vu.Context())
+	timer := time.AfterFunc(timeout, cancel)
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "k6", Version: "1.0.0"}, nil)
 	// shortcut: the newer MCP protocol removes ping, upgrade when the public ping API changes.
 	session, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
-	if timer != nil {
-		timer.Stop()
-	}
+	timer.Stop()
 	if err == nil && ctx.Err() != nil {
 		err = ctx.Err()
 		_ = session.Close()
@@ -186,13 +198,15 @@ func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, isSSE 
 		_ = session.Close()
 	})
 
-	return rt.ToValue(&Client{session: session, vu: m.vu, metrics: m.metrics}).ToObject(rt)
+	return rt.ToValue(&Client{session: session, vu: m.vu, metrics: m.metrics, timeout: timeout}).ToObject(rt)
 }
 
 // call runs one MCP request bound to the VU context and records its metrics.
 func call[R any](c *Client, method string, fn func(context.Context) (R, error)) (R, error) {
+	ctx, cancel := context.WithTimeout(c.vu.Context(), c.timeout)
+	defer cancel()
 	start := time.Now()
-	res, err := fn(c.vu.Context())
+	res, err := fn(ctx)
 	pushRequestMetrics(c, method, time.Since(start), err)
 	return res, err
 }

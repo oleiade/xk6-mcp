@@ -27,7 +27,50 @@ func testServer() *mcp.Server {
 	}) (*mcp.CallToolResult, any, error) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "Hello " + args.Name}}}, nil, nil
 	})
+	mcp.AddTool(server, &mcp.Tool{Name: "wait"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	})
 	return server
+}
+
+// runScript runs code against a fresh VU whose client connects to server over Streamable HTTP.
+func runScript(t *testing.T, server *mcp.Server, code string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	rt, _, _ := newTestRuntime(t, ctx)
+	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	t.Cleanup(httpServer.Close)
+	if err := rt.Set("url", httpServer.URL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RunString(code); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTimeout(t *testing.T) {
+	t.Parallel()
+	runScript(t, testServer(), `
+    for (const timeout of [0, "-1s", "soon"]) {
+      try {
+        new StreamableHTTPClient({base_url: url, timeout});
+        throw new Error("accepted timeout " + timeout);
+      } catch (e) {
+        if (!String(e).includes("invalid timeout")) throw e;
+      }
+    }
+    const client = new StreamableHTTPClient({base_url: url, timeout: "200ms"});
+    const start = Date.now();
+    try {
+      client.callTool({name: "wait"});
+      throw new Error("slow call succeeded");
+    } catch (e) {
+      if (!String(e).includes("deadline exceeded")) throw e;
+    }
+    if (Date.now() - start > 5000) throw new Error("timeout ignored");
+    if (client.callTool({name: "greet", arguments: {name: "k6"}}).content[0].text !== "Hello k6") throw new Error("client unusable after timeout");`)
 }
 
 func TestMCPServer(t *testing.T) {
@@ -109,7 +152,7 @@ func TestClients(t *testing.T) {
          if (!Array.isArray(list) || list.length !== 0) throw new Error("empty list must be an array");
        }
      } else {
-       if (tools.length !== 1 || tools[0].name !== "greet") throw new Error("list failed");
+       if (!tools.some(tool => tool.name === "greet")) throw new Error("list failed");
        let result = client.callTool({name: "greet", arguments: {name: "k6"}});
        if (result.content[0].text !== "Hello k6") throw new Error("call failed");
      }`, tc.name, config, tc.empty))
