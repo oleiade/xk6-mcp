@@ -20,8 +20,10 @@ import (
 	"go.k6.io/k6/v2/metrics"
 )
 
-func testServer() *mcp.Server {
-	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+func testServer() *mcp.Server { return newTestServer(nil) }
+
+func newTestServer(opts *mcp.ServerOptions) *mcp.Server {
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, opts)
 	mcp.AddTool(server, &mcp.Tool{Name: "greet"}, func(_ context.Context, _ *mcp.CallToolRequest, args struct {
 		Name string `json:"name"`
 	}) (*mcp.CallToolResult, any, error) {
@@ -131,26 +133,36 @@ func requestMethods(samples chan metrics.SampleContainer) []string {
 func TestClients(t *testing.T) {
 	server := testServer()
 	emptyServer := mcp.NewServer(&mcp.Implementation{Name: "empty", Version: "1"}, nil)
+	legacyServer := newTestServer(&mcp.ServerOptions{SupportedProtocolVersions: []string{"2025-06-18"}})
+	stateless := func(server *mcp.Server) http.Handler {
+		return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
+	}
 	for _, tc := range []struct {
-		name    string
-		handler http.Handler
-		empty   bool
+		name      string
+		transport string
+		handler   http.Handler
+		options   string
+		empty     bool
+		version   string
 	}{
-		{"SSEClient", mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return server }, nil), false},
-		{"StreamableHTTPClient", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil), false},
-		{"StreamableHTTPClient", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return emptyServer }, nil), true},
-		{"StdioClient", nil, false},
+		{"SSE", "SSEClient", sse(server), "", false, "2025-11-25"},
+		{"StreamableHTTP", "StreamableHTTPClient", streamable(server), "", false, "2025-11-25"},
+		{"StatelessStreamableHTTP", "StreamableHTTPClient", stateless(server), "", false, "2026-07-28"},
+		{"LegacyServer", "StreamableHTTPClient", stateless(legacyServer), "", false, "2025-06-18"},
+		{"PinnedVersion", "StreamableHTTPClient", stateless(server), `protocol_version: "2025-11-25"`, false, "2025-11-25"},
+		{"EmptyServer", "StreamableHTTPClient", stateless(emptyServer), "", true, "2026-07-28"},
+		{"Stdio", "StdioClient", nil, "", false, "2026-07-28"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			rt, registry, samples := newTestRuntime(t, ctx)
-			config := fmt.Sprintf(`{path: %q, args: ["-test.run=^TestMCPServer$"], env: {MCP_TEST_SERVER: "1"}}`, os.Args[0])
+			config := fmt.Sprintf(`{path: %q, args: ["-test.run=^TestMCPServer$"], env: {MCP_TEST_SERVER: "1"}, %s}`, os.Args[0], tc.options)
 			if tc.handler != nil {
 				httpServer := httptest.NewServer(tc.handler)
 				t.Cleanup(httpServer.Close)
-				config = fmt.Sprintf(`{base_url: %q}`, httpServer.URL)
+				config = fmt.Sprintf(`{base_url: %q, %s}`, httpServer.URL, tc.options)
 			}
 			_, err := rt.RunString(fmt.Sprintf(`var client = new %s(%s);
      if (!client.ping()) throw new Error("ping failed");
@@ -163,7 +175,7 @@ func TestClients(t *testing.T) {
        if (!tools.some(tool => tool.name === "greet")) throw new Error("list failed");
        let result = client.callTool({name: "greet", arguments: {name: "k6"}});
        if (result.content[0].text !== "Hello k6") throw new Error("call failed");
-     }`, tc.name, config, tc.empty))
+     }`, tc.transport, config, tc.empty))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -172,6 +184,9 @@ func TestClients(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = client.session.Close() }()
+			if got := client.session.InitializeResult().ProtocolVersion; got != tc.version {
+				t.Fatalf("negotiated protocol %s, want %s", got, tc.version)
+			}
 			if client.metrics.RequestDuration != registry.Get("mcp_request_duration") ||
 				client.metrics.RequestCount != registry.Get("mcp_request_count") ||
 				client.metrics.RequestErrors != registry.Get("mcp_request_errors") {
@@ -223,4 +238,18 @@ func TestHeaders(t *testing.T) {
         if (client.callTool({name: "greet", arguments: {name: "k6"}}).content[0].text !== "Hello k6") throw new Error("call failed");`, name))
 		})
 	}
+}
+
+func TestDiscover(t *testing.T) {
+	t.Parallel()
+	runScript(t, mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return testServer() }, &mcp.StreamableHTTPOptions{Stateless: true}), `
+    const result = new StreamableHTTPClient({base_url: url}).discover();
+    if (!result.supported_versions.includes("2026-07-28")) throw new Error("discover failed: " + JSON.stringify(result));
+    if (!result.capabilities.tools) throw new Error("missing tools capability");
+    try {
+      new StreamableHTTPClient({base_url: url, protocol_version: "2025-11-25"}).discover();
+      throw new Error("discover worked on a legacy session");
+    } catch (e) {
+      if (!String(e).includes("only supported in protocol version")) throw e;
+    }`)
 }

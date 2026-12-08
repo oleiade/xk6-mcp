@@ -80,6 +80,10 @@ type ClientConfig struct {
 	BaseURL string
 	Headers map[string]string
 
+	// ProtocolVersion pins the MCP protocol version. Defaults to the latest
+	// version both peers support.
+	ProtocolVersion string
+
 	// Timeout bounds the connection and each request. It takes milliseconds or
 	// a duration string such as "10s". Defaults to 60s.
 	Timeout any
@@ -202,8 +206,7 @@ func (m *MCPInstance) connect(rt *sobek.Runtime, transport mcp.Transport, cfg Cl
 	timer := time.AfterFunc(timeout, cancel)
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "k6", Version: "1.0.0"}, nil)
-	// shortcut: the newer MCP protocol removes ping, upgrade when the public ping API changes.
-	session, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+	session, err := client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: cfg.ProtocolVersion})
 	timer.Stop()
 	if err == nil && ctx.Err() != nil {
 		err = ctx.Err()
@@ -247,11 +250,27 @@ func listAll[T any](c *Client, method string, items func(context.Context) iter.S
 	})
 }
 
+// statelessProtocolVersion is the first MCP version without ping and with server/discover.
+const statelessProtocolVersion = "2026-07-28"
+
+// Ping reports whether the server answers. Protocol 2026-07-28 removed ping,
+// so on those sessions it sends server/discover, the stateless round trip.
 func (c *Client) Ping() bool {
-	_, err := call(c, "Ping", func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, c.session.Ping(ctx, &mcp.PingParams{})
+	_, err := call(c, "Ping", func(ctx context.Context) (any, error) {
+		if c.session.InitializeResult().ProtocolVersion >= statelessProtocolVersion {
+			return c.session.Discover(ctx, &mcp.DiscoverParams{})
+		}
+		return nil, c.session.Ping(ctx, &mcp.PingParams{})
 	})
 	return err == nil
+}
+
+// Discover asks the server for its versions, capabilities and identity.
+// It needs protocol 2026-07-28 or later.
+func (c *Client) Discover() (*mcp.DiscoverResult, error) {
+	return call(c, "Discover", func(ctx context.Context) (*mcp.DiscoverResult, error) {
+		return c.session.Discover(ctx, &mcp.DiscoverParams{})
+	})
 }
 
 func (c *Client) ListTools(r mcp.ListToolsParams) (*mcp.ListToolsResult, error) {

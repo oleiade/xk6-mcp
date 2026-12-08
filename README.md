@@ -8,7 +8,7 @@ A k6 extension for testing [Model Context Protocol (MCP)](https://modelcontextpr
 ## Installation
 
 Building this extension requires Go 1.27.4 or later and k6 v2. It has been verified with k6 v2.4.0.
-The extension negotiates MCP protocol 2025-11-25 to preserve support for `ping`.
+The extension negotiates the latest MCP protocol the server supports, up to 2026-07-28.
 
 1. First, ensure you have [xk6](https://github.com/grafana/xk6) installed:
 ```bash
@@ -97,6 +97,25 @@ const client = new mcp.SSEClient({
 // Streamable HTTP
 const client = new mcp.StreamableHTTPClient({
     base_url: 'http://localhost:3001',
+});
+```
+
+#### What about protocol versions?
+
+Clients negotiate the latest version both sides support.
+Against a 2026-07-28 server, they use the stateless lifecycle and `server/discover`.
+Older servers get the legacy `initialize` handshake.
+SSE servers and stateful Streamable HTTP servers only speak 2025-11-25 and older.
+
+Version 2026-07-28 removes `ping`, so `client.ping()` sends `server/discover` on those sessions.
+`client.discover()` returns the server's supported versions, capabilities and identity on 2026-07-28 sessions.
+
+Set `protocol_version` to test a specific version:
+
+```javascript
+const client = new mcp.StreamableHTTPClient({
+    base_url: 'http://localhost:3001',
+    protocol_version: '2025-11-25',
 });
 ```
 
