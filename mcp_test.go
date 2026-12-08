@@ -23,7 +23,18 @@ import (
 func testServer() *mcp.Server { return newTestServer(nil) }
 
 func newTestServer(opts *mcp.ServerOptions) *mcp.Server {
+	if opts == nil {
+		opts = &mcp.ServerOptions{}
+	}
+	opts.CompletionHandler = func(_ context.Context, req *mcp.CompleteRequest) (*mcp.CompleteResult, error) {
+		return &mcp.CompleteResult{Completion: mcp.CompletionResultDetails{Values: []string{req.Params.Argument.Value + "6"}}}, nil
+	}
+	opts.SubscribeHandler = func(context.Context, *mcp.SubscribeRequest) error { return nil }
+	opts.UnsubscribeHandler = func(context.Context, *mcp.UnsubscribeRequest) error { return nil }
 	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, opts)
+	server.AddResourceTemplate(&mcp.ResourceTemplate{Name: "file", URITemplate: "file:///{path}"}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: "content"}}}, nil
+	})
 	mcp.AddTool(server, &mcp.Tool{Name: "greet"}, func(_ context.Context, _ *mcp.CallToolRequest, args struct {
 		Name string `json:"name"`
 	}) (*mcp.CallToolResult, any, error) {
@@ -57,6 +68,36 @@ func runScript(t *testing.T, handler http.Handler, code string) {
 	}
 	if _, err := rt.RunString(code); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClientMethods(t *testing.T) {
+	t.Parallel()
+	for name, handler := range map[string]http.Handler{
+		"Legacy":    streamable(testServer()),
+		"Stateless": mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return testServer() }, &mcp.StreamableHTTPOptions{Stateless: true}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			runScript(t, handler, `
+        const stateless = `+fmt.Sprint(name == "Stateless")+`;
+        const client = new StreamableHTTPClient({base_url: url});
+        const page = client.listResourceTemplates({});
+        if (page.resource_templates.length !== 1) throw new Error("listResourceTemplates failed: " + JSON.stringify(page));
+        const all = client.listAllResourceTemplates({}).resource_templates;
+        if (all.length !== 1 || all[0].uri_template !== "file:///{path}") throw new Error("listAllResourceTemplates failed: " + JSON.stringify(all));
+        if (client.readResource({uri: "file:///a"}).contents[0].text !== "content") throw new Error("template read failed");
+        const completion = client.complete({ref: {type: "ref/resource", uri: "file:///{path}"}, argument: {name: "path", value: "k"}});
+        if (completion.completion.values[0] !== "k6") throw new Error("complete failed: " + JSON.stringify(completion));
+        try {
+          client.setLoggingLevel({level: "info"});
+          if (stateless) throw new Error("setLoggingLevel worked on a stateless session");
+        } catch (e) {
+          if (!stateless || !String(e).includes("io.modelcontextprotocol/logLevel")) throw e;
+        }
+        client.subscribe({uri: "file:///a"});
+        client.unsubscribe({uri: "file:///a"});`)
+		})
 	}
 }
 

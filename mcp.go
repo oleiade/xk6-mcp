@@ -363,6 +363,62 @@ func (c *Client) ListAllPrompts(r ListAllPromptsParams) (*ListAllPromptsResult, 
 	return &ListAllPromptsResult{Prompts: prompts}, nil
 }
 
+func (c *Client) ListResourceTemplates(r mcp.ListResourceTemplatesParams) (*mcp.ListResourceTemplatesResult, error) {
+	return call(c, "ListResourceTemplates", func(ctx context.Context) (*mcp.ListResourceTemplatesResult, error) {
+		return c.session.ListResourceTemplates(ctx, &r)
+	})
+}
+
+type ListAllResourceTemplatesParams struct {
+	Meta mcp.Meta
+}
+
+type ListAllResourceTemplatesResult struct {
+	ResourceTemplates []mcp.ResourceTemplate
+}
+
+func (c *Client) ListAllResourceTemplates(r ListAllResourceTemplatesParams) (*ListAllResourceTemplatesResult, error) {
+	templates, err := listAll(c, "ListAllResourceTemplates", func(ctx context.Context) iter.Seq2[*mcp.ResourceTemplate, error] {
+		return c.session.ResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{Meta: r.Meta})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list resource templates: %w", err)
+	}
+	return &ListAllResourceTemplatesResult{ResourceTemplates: templates}, nil
+}
+
+func (c *Client) Complete(r mcp.CompleteParams) (*mcp.CompleteResult, error) {
+	return call(c, "Complete", func(ctx context.Context) (*mcp.CompleteResult, error) {
+		return c.session.Complete(ctx, &r)
+	})
+}
+
+// SetLoggingLevel asks the server for log messages at level or above.
+func (c *Client) SetLoggingLevel(r mcp.SetLoggingLevelParams) error {
+	_, err := call(c, "SetLoggingLevel", func(ctx context.Context) (struct{}, error) {
+		if c.session.InitializeResult().ProtocolVersion >= statelessProtocolVersion {
+			// Servers ignore session log levels on these sessions.
+			return struct{}{}, fmt.Errorf("logging/setLevel needs protocol before %s; set %q in each request's _meta instead", statelessProtocolVersion, mcp.MetaKeyLogLevel)
+		}
+		return struct{}{}, c.session.SetLoggingLevel(ctx, &r)
+	})
+	return err
+}
+
+func (c *Client) Subscribe(r mcp.SubscribeParams) error {
+	_, err := call(c, "Subscribe", func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, c.session.Subscribe(ctx, &r)
+	})
+	return err
+}
+
+func (c *Client) Unsubscribe(r mcp.UnsubscribeParams) error {
+	_, err := call(c, "Unsubscribe", func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, c.session.Unsubscribe(ctx, &r)
+	})
+	return err
+}
+
 func pushRequestMetrics(client *Client, method string, duration time.Duration, err error) {
 	metrics.PushIfNotDone(client.vu.Context(), client.vu.State().Samples, metrics.Sample{
 		TimeSeries: metrics.TimeSeries{

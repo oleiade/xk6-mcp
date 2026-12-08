@@ -146,18 +146,39 @@ const client = new mcp.StreamableHTTPClient({
 
 #### What about pagination?
 
-The extension offers two ways to list resources, tools, and prompts:
+The extension offers two ways to list tools, resources, resource templates, and prompts:
 
 ```javascript
 // With All: Handles pagination automatically
 const allTools = client.listAllTools();
 const allResources = client.listAllResources();
 const allPrompts = client.listAllPrompts();
+const allTemplates = client.listAllResourceTemplates();
 
 // Without All: Requires manual pagination
 const first = client.listTools()
 const second = client.listTools({ cursor: first.next_cursor });
 ```
+
+#### What about completions, subscriptions and logging?
+
+```javascript
+// Argument completion
+const completion = client.complete({
+    ref: { type: 'ref/prompt', name: 'greet' },
+    argument: { name: 'name', value: 'Gra' },
+});
+console.log(completion.completion.values);
+
+// Resource change notifications
+client.subscribe({ uri: 'embedded:info' });
+client.unsubscribe({ uri: 'embedded:info' });
+
+// Server log level, before protocol 2026-07-28
+client.setLoggingLevel({ level: 'info' });
+```
+
+From protocol 2026-07-28, `setLoggingLevel` throws, because servers take the level from each request instead.
 
 #### What about metrics?
 
