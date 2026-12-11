@@ -1,0 +1,8 @@
+version: "2"
+linters:
+  exclusions:
+    rules:
+      # The extension keeps sampling, elicitation, roots and logging working
+      # through the deprecation window SEP-2577 grants them.
+      - linters: [staticcheck]
+        text: "SA1019: .* deprecated as of protocol version 2026-07-28 \\(SEP-2577\\)"
